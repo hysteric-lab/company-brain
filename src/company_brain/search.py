@@ -35,6 +35,26 @@ why will with would you your
 _FTS_QUERY_ERRORS = ("fts5", "syntax error", "unterminated", "no such column")
 
 
+# CJK ideograph ranges, plus kana so Japanese text is not treated as Latin.
+_CJK_RANGES = (
+    (0x3040, 0x30FF),  # hiragana and katakana
+    (0x3400, 0x4DBF),  # CJK unified ideographs extension A
+    (0x4E00, 0x9FFF),  # CJK unified ideographs
+    (0xF900, 0xFAFF),  # CJK compatibility ideographs
+)
+
+
+def _is_cjk(ch: str) -> bool:
+    """True when the character is a CJK ideograph or kana."""
+    code = ord(ch)
+    return any(lo <= code <= hi for lo, hi in _CJK_RANGES)
+
+
+def _has_cjk(text: str) -> bool:
+    """True when the text contains a CJK ideograph or kana."""
+    return any(_is_cjk(ch) for ch in text)
+
+
 def _cjk_shingles(query: str) -> list[str]:
     """Overlapping 3-grams of a no-space query (CJK), punctuation removed."""
     q = re.sub(r"\W", "", query)
@@ -53,6 +73,47 @@ def fts_match_variants(query: str) -> list[str]:
     if shingles:
         variants.append(" OR ".join(f'"{s}"' for s in shingles))
     return variants
+
+
+def _short_cjk_needle(query: str) -> str:
+    """The two CJK characters of a short query, or "" when the query is not one.
+
+    Punctuation and spacing are dropped, so 薪資? and 薪 資 ask the same
+    question. Any other letter or digit makes the query longer than a literal
+    match can serve, and then the FTS path has to answer it on its own.
+    """
+    core = "".join(ch for ch in query if ch.isalnum())
+    if len(core) == 2 and all(_is_cjk(ch) for ch in core):
+        return core
+    return ""
+
+
+def _short_cjk_fallback(con: sqlite3.Connection, query: str) -> list[int]:
+    """Chunk ids for a bare two-character CJK query, matched literally.
+
+    The FTS5 trigram tokenizer needs three contiguous characters, so a query
+    such as 薪資 has no variant that can ever match. Fall back to SQLite's
+    `instr`, a literal substring test, for exactly that gap.
+
+    Only a bare two-character CJK query qualifies: a short Latin word must
+    not match by substring, and a single CJK character is not enough, because
+    a character such as 的 occurs in nearly every document and would match
+    everything.
+
+    Results are ordered by how often the needle appears in the chunk, then by
+    the shorter chunk, so the most on-topic passages come first, and the list
+    is capped at CANDIDATES like the FTS path.
+    """
+    needle = _short_cjk_needle(query)
+    if not needle:
+        return []
+    rows = con.execute(
+        "SELECT id FROM chunks WHERE instr(text, ?) > 0 "
+        "ORDER BY (length(text) - length(replace(text, ?, ''))) DESC, length(text) ASC, id "
+        "LIMIT ?",
+        (needle, needle, CANDIDATES),
+    ).fetchall()
+    return [r[0] for r in rows]
 
 
 def fts_search(con: sqlite3.Connection, query: str) -> list[int]:
@@ -110,7 +171,19 @@ def rrf_merge(fts: list[int], vec: list[int]) -> list[tuple[int, float, list[str
 def search(con: sqlite3.Connection, query: str, embedder: Embedder | None, top: int = 5,
            max_distance: float = MAX_VEC_DISTANCE) -> list[Hit]:
     top = max(1, top)
-    merged = rrf_merge(fts_search(con, query), vec_search(con, query, embedder, max_distance))[:top]
+    merged = rrf_merge(fts_search(con, query), vec_search(con, query, embedder, max_distance))
+    # A bare two-character CJK query has no FTS variant that can match, so it
+    # needs the literal substring lane. The literal matches are a lower tier:
+    # they only know the characters appear somewhere in the chunk, so they fill
+    # the slots the ranked lanes leave empty instead of competing with them.
+    # Folding them into the fusion instead would let every literal hit that
+    # also appears in a ranked lane score twice and push a semantically better
+    # answer out of the results.
+    if len(merged) < top:
+        seen = {cid for cid, _, _ in merged}
+        literal = [cid for cid in _short_cjk_fallback(con, query) if cid not in seen]
+        merged = merged + [(cid, 0.0, ["literal"]) for cid in literal[: top - len(merged)]]
+    merged = merged[:top]
     if not merged:
         return []
     # One read for all hits: a chunk deleted by a concurrent ingest is simply absent.
