@@ -107,11 +107,14 @@ def test_short_cjk_fallback_ranks_substance_over_repetition(con, tmp_path):
     (root / "policy.md").write_text("員工薪資政策：薪資每月五日發放，年終獎金依據績效。\n", encoding="utf-8")
     (root / "stuffed.md").write_text("薪資薪資薪資薪資薪資薪資。\n", encoding="utf-8")
     (root / "mention.md").write_text("福利條款提及薪資一次。\n", encoding="utf-8")
+    (root / "heading.md").write_text("## 薪資調整\n", encoding="utf-8")
     ingest(con, root, None)
     paths = [h.path for h in search(con, "薪資", None, top=10, max_distance=MAXD)]
     # Counting occurrences would put stuffed.md first; it only repeats the query.
     assert paths[0] == "policy.md"
     assert paths[-1] == "stuffed.md"
+    # One mention in a short heading is not stuffing.
+    assert paths.index("heading.md") < paths.index("stuffed.md")
 
 
 def test_short_cjk_fallback_is_capped(con, tmp_path):
@@ -206,6 +209,100 @@ def test_literal_lane_never_takes_rank_one(con, tmp_path):
     assert [h.path for h in search(con, "薪資", emb, top=1, max_distance=MAXD)] == ["best.md"]
 
 
+def test_reserved_slot_goes_to_the_closest_substantive_literal_hit(con, tmp_path):
+    """With an embedder, vector distance orders the literal lane, and a chunk
+    that only repeats the query never takes the reserved slot."""
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
+    angles = {"薪酬": 0.0, "發放日": 1.4, "每年檢討": 1.8, "薪資薪資": 1.35}
+    for i in range(6):
+        (root / f"benefit{i}.md").write_text(f"福利說明第{i}條。\n", encoding="utf-8")
+        angles[f"第{i}條"] = 0.05 * (i + 1)
+    # All three sit beyond MAXD, so only the literal lane can find them.
+    # near.md is closer than far.md but scores lower on term frequency, and
+    # stuffed.md is the closest of all but only repeats the query.
+    (root / "near.md").write_text("員工薪資發放日為每月五日。\n", encoding="utf-8")
+    (root / "far.md").write_text("薪資與薪資調整說明，薪資每年檢討。\n", encoding="utf-8")
+    (root / "stuffed.md").write_text("薪資薪資薪資。\n", encoding="utf-8")
+    emb = AngleEmbedder(angles)
+    ingest(con, root, emb)
+    hits = search(con, "薪資", emb, top=5, max_distance=MAXD)
+    assert hits[0].path == "best.md"
+    assert hits[-1].path == "near.md" and hits[-1].sources == ["literal"]
+
+
+def test_literal_distances_cover_more_than_one_batch(con, tmp_path):
+    """Vector distances for the literal lane are read in batches of 500 ids.
+    The closest match is ingested after the first 500, and on term frequency
+    alone it would lose, so only a distance from a later batch can pick it."""
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
+    angles = {"薪酬": 0.0, "發放日": 1.5, "條款": 1.9}
+    for i in range(6):
+        (root / f"benefit{i}.md").write_text(f"福利說明第{i}條。\n", encoding="utf-8")
+        angles[f"第{i}條"] = 0.05 * (i + 1)
+    for i in range(520):
+        (root / f"clause{i:03d}.md").write_text(f"薪資條款{i}。\n", encoding="utf-8")
+    (root / "zz_near.md").write_text("薪資發放日\n", encoding="utf-8")
+    emb = AngleEmbedder(angles)
+    ingest(con, root, emb)
+    hits = search(con, "薪資", emb, top=5, max_distance=MAXD)
+    assert hits[0].path == "best.md"
+    assert hits[-1].path == "zz_near.md"
+
+def test_stuffed_literal_hit_gets_no_reserved_slot(con, tmp_path):
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
+    angles = {"薪酬": 0.0, "薪資薪資": 2.0}
+    for i in range(6):
+        (root / f"benefit{i}.md").write_text(f"福利說明第{i}條。\n", encoding="utf-8")
+        angles[f"第{i}條"] = 0.05 * (i + 1)
+    (root / "stuffed.md").write_text("薪資薪資薪資。\n", encoding="utf-8")
+    emb = AngleEmbedder(angles)
+    ingest(con, root, emb)
+    paths = [h.path for h in search(con, "薪資", emb, top=5, max_distance=MAXD)]
+    assert "stuffed.md" not in paths
+    assert len(paths) == 5
+
+
+def test_short_heading_with_one_mention_takes_the_reserved_slot(con, tmp_path):
+    """A heading such as 薪資調整 mentions the query once; the needle covers
+    half its letters, but one mention is not stuffing, so it qualifies."""
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
+    angles = {"薪酬": 0.0, "調整": 2.0}
+    for i in range(6):
+        (root / f"benefit{i}.md").write_text(f"福利說明第{i}條。\n", encoding="utf-8")
+        angles[f"第{i}條"] = 0.05 * (i + 1)
+    (root / "heading.md").write_text("## 薪資調整\n", encoding="utf-8")
+    emb = AngleEmbedder(angles)
+    ingest(con, root, emb)
+    hits = search(con, "薪資", emb, top=5, max_distance=MAXD)
+    assert hits[0].path == "best.md"
+    assert hits[-1].path == "heading.md"
+
+def test_no_reserved_slot_when_a_ranked_hit_already_contains_the_query(con, tmp_path):
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
+    angles = {"薪酬": 0.0, "發放日": 2.0}
+    for i in range(6):
+        extra = "，含薪資補貼" if i == 2 else ""
+        (root / f"benefit{i}.md").write_text(f"福利說明第{i}條{extra}。\n", encoding="utf-8")
+        angles[f"第{i}條"] = 0.05 * (i + 1)
+    (root / "payday.md").write_text("員工薪資發放日為每月五日。\n", encoding="utf-8")
+    emb = AngleEmbedder(angles)
+    ingest(con, root, emb)
+    paths = [h.path for h in search(con, "薪資", emb, top=5, max_distance=MAXD)]
+    # benefit2 is ranked third and already shows the query verbatim, so the
+    # ranked order stands and payday.md takes no slot.
+    assert paths == ["best.md", "benefit0.md", "benefit1.md", "benefit2.md", "benefit3.md"]
+
+
 def test_short_cjk_fallback_does_not_evict_vector_ranked_answer(con, tmp_path, monkeypatch):
     """A literal-substring match must not push a semantically better answer out.
 
@@ -234,7 +331,7 @@ def test_short_cjk_fallback_does_not_evict_vector_ranked_answer(con, tmp_path, m
                 if input_type == "query":
                     angle = 0.0
                 elif "薪酬" in t:
-                    angle = 0.04          # vector rank 4
+                    angle = 0.045         # between noise3 and noise4, no tie
                 else:
                     digits = "".join(c for c in t if c.isdigit())
                     angle = 0.01 * (int(digits) + 1)
