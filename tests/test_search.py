@@ -117,6 +117,48 @@ def test_short_cjk_fallback_ranks_substance_over_repetition(con, tmp_path):
     assert paths.index("heading.md") < paths.index("stuffed.md")
 
 
+def test_padded_repetition_does_not_bury_the_answer(con, tmp_path):
+    """Two mentions padded with filler keep the needle under the stuffing
+    share, so only the rule that repetition earns nothing protects the
+    answer. Sixty such chunks would otherwise fill the whole cap."""
+    root = tmp_path / "zh"
+    root.mkdir()
+    for i in range(60):
+        (root / f"noise{i:02d}.md").write_text(f"薪資薪資甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉{i}\n", encoding="utf-8")
+    (root / "zz_answer.md").write_text("員工薪資政策：每月五日發放，年終獎金依績效核算並依法申報。\n", encoding="utf-8")
+    ingest(con, root, None)
+    assert search(con, "薪資", None, top=5, max_distance=MAXD)[0].path == "zz_answer.md"
+
+
+def test_copied_boilerplate_does_not_bury_the_answer(con, tmp_path):
+    """A footer copied into many documents is one passage, not sixty."""
+    root = tmp_path / "zh"
+    root.mkdir()
+    footer = "本文件所載員工薪資與福利資訊均屬公司機密，未經人資部書面同意不得轉載或外流。"
+    for i in range(60):
+        (root / f"doc{i:02d}.md").write_text(footer + "\n", encoding="utf-8")
+    (root / "zz_answer.md").write_text("員工薪資政策：每月五日發放，年終獎金依績效核算。\n", encoding="utf-8")
+    ingest(con, root, None)
+    paths = [h.path for h in search(con, "薪資", None, top=5, max_distance=MAXD)]
+    assert paths[:2] == ["doc00.md", "zz_answer.md"]
+
+
+def test_stuffing_boundary_two_mentions_at_half_coverage(con, tmp_path):
+    """Exactly two mentions covering exactly half the letters is stuffing:
+    it takes no reserved slot."""
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
+    angles = {"薪酬": 0.0, "甲乙": 2.0}
+    for i in range(6):
+        (root / f"benefit{i}.md").write_text(f"福利說明第{i}條。\n", encoding="utf-8")
+        angles[f"第{i}條"] = 0.05 * (i + 1)
+    (root / "edge.md").write_text("薪資甲乙薪資丙丁\n", encoding="utf-8")
+    emb = AngleEmbedder(angles)
+    ingest(con, root, emb)
+    paths = [h.path for h in search(con, "薪資", emb, top=5, max_distance=MAXD)]
+    assert "edge.md" not in paths and len(paths) == 5
+
 def test_short_cjk_fallback_is_capped(con, tmp_path):
     from company_brain.config import CANDIDATES
 
@@ -215,15 +257,16 @@ def test_reserved_slot_goes_to_the_closest_substantive_literal_hit(con, tmp_path
     root = tmp_path / "zh"
     root.mkdir()
     (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
-    angles = {"薪酬": 0.0, "發放日": 1.4, "每年檢討": 1.8, "薪資薪資": 1.35}
+    angles = {"薪酬": 0.0, "發放日": 1.4, "檢討": 1.8, "薪資薪資": 1.35}
     for i in range(6):
         (root / f"benefit{i}.md").write_text(f"福利說明第{i}條。\n", encoding="utf-8")
         angles[f"第{i}條"] = 0.05 * (i + 1)
     # All three sit beyond MAXD, so only the literal lane can find them.
-    # near.md is closer than far.md but scores lower on term frequency, and
-    # stuffed.md is the closest of all but only repeats the query.
+    # near.md is closer than far.md but loses on text alone (the needle is a
+    # larger share of it), and stuffed.md is the closest of all but only
+    # repeats the query.
     (root / "near.md").write_text("員工薪資發放日為每月五日。\n", encoding="utf-8")
-    (root / "far.md").write_text("薪資與薪資調整說明，薪資每年檢討。\n", encoding="utf-8")
+    (root / "far.md").write_text("公司年度員工薪資調整作業將於每年三月統一檢討並公告。\n", encoding="utf-8")
     (root / "stuffed.md").write_text("薪資薪資薪資。\n", encoding="utf-8")
     emb = AngleEmbedder(angles)
     ingest(con, root, emb)

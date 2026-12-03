@@ -94,8 +94,6 @@ def _short_cjk_needle(query: str) -> str:
 # every chunk that is about something and never gets a reserved slot. A single
 # mention never counts, so a short heading such as 薪資調整 is not stuffing.
 _STUFFED_COVERAGE = 0.5
-# Term-frequency saturation, as in BM25: a third mention adds less than a second.
-_TF_SATURATION = 1.2
 
 
 def _vector_distances(con: sqlite3.Connection, ids: list[int],
@@ -142,11 +140,14 @@ def _literal_matches(con: sqlite3.Connection, query: str,
     1. Chunks that are about something come before chunks that only repeat
        the needle (it occurs at least twice and covers half or more of their
        letters).
-    2. With a query vector, the chunk closer to the query in embedding space.
-    3. Without one, saturated term frequency discounted by how much of the
-       chunk the needle covers, so a third mention adds little and a chunk
-       made of the needle earns nothing for it.
-    4. The shorter chunk, then the lower id, so the order is deterministic.
+    2. A chunk whose text repeats an earlier match word for word (a footer
+       or header copied into many documents) comes after every distinct one.
+    3. With a query vector, the chunk closer to the query in embedding space.
+    4. Then the chunk in which the needle is the smaller share of the text.
+       Repeating the needle never earns anything: only presence counts, so
+       padding a chunk with more mentions cannot lift it over a passage that
+       names the query once and goes on to say something about it.
+    5. The shorter chunk, then the lower id, so the order is deterministic.
 
     Returns the ranked ids, capped at CANDIDATES, the set of every matching
     id, and the set of qualifying ids (the matches that are not stuffing).
@@ -154,18 +155,22 @@ def _literal_matches(con: sqlite3.Connection, query: str,
     needle = _short_cjk_needle(query)
     if not needle:
         return [], set(), set()
-    rows = con.execute("SELECT id, text FROM chunks WHERE instr(text, ?) > 0", (needle,)).fetchall()
+    rows = con.execute(
+        "SELECT id, text FROM chunks WHERE instr(text, ?) > 0 ORDER BY id", (needle,)
+    ).fetchall()
     if not rows:
         return [], set(), set()
     distance = _vector_distances(con, [cid for cid, _ in rows], query_vector)
 
     keys = {}
+    texts_seen: set[str] = set()
     for cid, text in rows:
         count = text.count(needle)
         coverage = count * len(needle) / sum(ch.isalnum() for ch in text)
-        tf = count * (_TF_SATURATION + 1) / (count + _TF_SATURATION)
         stuffed = count >= 2 and coverage >= _STUFFED_COVERAGE
-        keys[cid] = (stuffed, distance.get(cid, math.inf), -tf * (1 - coverage), len(text), cid)
+        duplicate = text in texts_seen
+        texts_seen.add(text)
+        keys[cid] = (stuffed, duplicate, distance.get(cid, math.inf), coverage, len(text), cid)
 
     ranked = sorted(keys, key=keys.__getitem__)
     return ranked[:CANDIDATES], set(keys), {cid for cid, key in keys.items() if not key[0]}
