@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 import sys
@@ -88,8 +89,34 @@ def _short_cjk_needle(query: str) -> str:
     return ""
 
 
-def _short_cjk_fallback(con: sqlite3.Connection, query: str) -> list[int]:
-    """Chunk ids for a bare two-character CJK query, matched literally.
+# A chunk in which the needle makes up at least this share of its letters and
+# digits only repeats the query; it ranks after every chunk that is about
+# something.
+_STUFFED_COVERAGE = 0.5
+# Term-frequency saturation, as in BM25: a third mention adds less than a second.
+_TF_SATURATION = 1.2
+
+
+def _vector_distances(con: sqlite3.Connection, ids: list[int],
+                      query_vector: list[float] | None) -> dict[int, float]:
+    """L2 distance from the query vector to each listed chunk that has an embedding."""
+    if query_vector is None or not ids:
+        return {}
+    blob = sqlite_vec.serialize_float32(query_vector)
+    out: dict[int, float] = {}
+    for i in range(0, len(ids), 500):
+        batch = ids[i:i + 500]
+        out.update(con.execute(
+            "SELECT chunk_id, vec_distance_L2(embedding, ?) FROM vec_chunks "
+            f"WHERE chunk_id IN ({','.join('?' * len(batch))})",
+            [blob, *batch],
+        ).fetchall())
+    return out
+
+
+def _literal_matches(con: sqlite3.Connection, query: str,
+                     query_vector: list[float] | None = None) -> tuple[list[int], set[int]]:
+    """Literal-lane hits for a bare two-character CJK query.
 
     The FTS5 trigram tokenizer needs three contiguous characters, so a query
     such as 薪資 has no variant that can ever match. Fall back to SQLite's
@@ -100,20 +127,39 @@ def _short_cjk_fallback(con: sqlite3.Connection, query: str) -> list[int]:
     a character such as 的 occurs in nearly every document and would match
     everything.
 
-    Results are ordered by how often the needle appears in the chunk, then by
-    the shorter chunk, so the most on-topic passages come first, and the list
-    is capped at CANDIDATES like the FTS path.
+    Every matching chunk is ranked before the list is cut to CANDIDATES, so a
+    pile of keyword-stuffed chunks cannot push a substantive one out before it
+    is even compared. The ranking, in order:
+
+    1. Chunks that are about something come before chunks that only repeat
+       the needle (the needle covers half or more of their letters).
+    2. With a query vector, the chunk closer to the query in embedding space.
+    3. Without one, saturated term frequency discounted by how much of the
+       chunk the needle covers, so a third mention adds little and a chunk
+       made of the needle earns nothing for it.
+    4. The shorter chunk, then the lower id, so the order is deterministic.
+
+    Returns the ranked ids, capped at CANDIDATES, and the set of every
+    matching id.
     """
     needle = _short_cjk_needle(query)
     if not needle:
-        return []
-    rows = con.execute(
-        "SELECT id FROM chunks WHERE instr(text, ?) > 0 "
-        "ORDER BY (length(text) - length(replace(text, ?, ''))) DESC, length(text) ASC, id "
-        "LIMIT ?",
-        (needle, needle, CANDIDATES),
-    ).fetchall()
-    return [r[0] for r in rows]
+        return [], set()
+    rows = con.execute("SELECT id, text FROM chunks WHERE instr(text, ?) > 0", (needle,)).fetchall()
+    if not rows:
+        return [], set()
+    distance = _vector_distances(con, [cid for cid, _ in rows], query_vector)
+
+    def relevance(row: tuple[int, str]) -> tuple:
+        cid, text = row
+        count = text.count(needle)
+        coverage = count * len(needle) / sum(ch.isalnum() for ch in text)
+        tf = count * (_TF_SATURATION + 1) / (count + _TF_SATURATION)
+        return (coverage >= _STUFFED_COVERAGE, distance.get(cid, math.inf),
+                -tf * (1 - coverage), len(text), cid)
+
+    rows.sort(key=relevance)
+    return [cid for cid, _ in rows[:CANDIDATES]], {cid for cid, _ in rows}
 
 
 def fts_search(con: sqlite3.Connection, query: str) -> list[int]:
@@ -140,22 +186,34 @@ def fts_search(con: sqlite3.Connection, query: str) -> list[int]:
     return []
 
 
-def vec_search(con: sqlite3.Connection, query: str, embedder: Embedder | None,
-               max_distance: float) -> list[int]:
-    """Chunk ids by KNN distance, dropping anything farther than max_distance."""
+def _query_vector(query: str, embedder: Embedder | None) -> list[float] | None:
+    """The query's embedding, or None when there is no embedder or it fails."""
     if embedder is None:
-        return []
+        return None
     try:
-        emb = embedder.embed([query], "query")[0]
+        return embedder.embed([query], "query")[0]
     except Exception as e:
         print(f"(vector search unavailable: {e})", file=sys.stderr)
+        return None
+
+
+def _knn(con: sqlite3.Connection, query_vector: list[float] | None,
+         max_distance: float) -> list[int]:
+    """Chunk ids by KNN distance to the query vector, dropping anything farther than max_distance."""
+    if query_vector is None:
         return []
     rows = con.execute(
         "SELECT chunk_id, distance FROM vec_chunks WHERE embedding MATCH ? AND k = ? "
         "ORDER BY distance",
-        (sqlite_vec.serialize_float32(emb), CANDIDATES),
+        (sqlite_vec.serialize_float32(query_vector), CANDIDATES),
     ).fetchall()
     return [cid for cid, dist in rows if dist <= max_distance]
+
+
+def vec_search(con: sqlite3.Connection, query: str, embedder: Embedder | None,
+               max_distance: float) -> list[int]:
+    """Chunk ids by KNN distance, dropping anything farther than max_distance."""
+    return _knn(con, _query_vector(query, embedder), max_distance)
 
 
 def rrf_merge(fts: list[int], vec: list[int]) -> list[tuple[int, float, list[str]]]:
@@ -168,22 +226,38 @@ def rrf_merge(fts: list[int], vec: list[int]) -> list[tuple[int, float, list[str
     return sorted(((cid, s, src) for cid, (s, src) in scores.items()), key=lambda e: -e[1])
 
 
+def _place_literal(ranked: list[tuple[int, float, list[str]]], literal: list[int],
+                   matching: set[int], top: int) -> list[tuple[int, float, list[str]]]:
+    """Fit the literal lane into the top results without letting it outrank them.
+
+    The literal lane is a lower tier: it only knows the characters appear
+    somewhere in the chunk, so it never takes part in the fusion and never
+    goes ahead of a ranked hit. It fills the slots the ranked lanes leave
+    empty. When the ranked lanes fill every slot and none of those hits
+    contains the query, the last slot is handed to the best literal hit, so a
+    document that contains the query verbatim stays reachable. Rank 1 is
+    never given up, so with top == 1 the ranked answer keeps it.
+    """
+    head = ranked[:top]
+    seen = {cid for cid, _, _ in head}
+    extra = [(cid, 0.0, ["literal"]) for cid in literal if cid not in seen]
+    if not extra:
+        return head
+    if len(head) == top and top > 1 and not seen & matching:
+        head = head[:top - 1]
+    return (head + extra)[:top]
+
+
 def search(con: sqlite3.Connection, query: str, embedder: Embedder | None, top: int = 5,
            max_distance: float = MAX_VEC_DISTANCE) -> list[Hit]:
     top = max(1, top)
-    merged = rrf_merge(fts_search(con, query), vec_search(con, query, embedder, max_distance))
+    query_vector = _query_vector(query, embedder)
+    ranked = rrf_merge(fts_search(con, query), _knn(con, query_vector, max_distance))
     # A bare two-character CJK query has no FTS variant that can match, so it
-    # needs the literal substring lane. The literal matches are a lower tier:
-    # they only know the characters appear somewhere in the chunk, so they fill
-    # the slots the ranked lanes leave empty instead of competing with them.
-    # Folding them into the fusion instead would let every literal hit that
-    # also appears in a ranked lane score twice and push a semantically better
-    # answer out of the results.
-    if len(merged) < top:
-        seen = {cid for cid, _, _ in merged}
-        literal = [cid for cid in _short_cjk_fallback(con, query) if cid not in seen]
-        merged = merged + [(cid, 0.0, ["literal"]) for cid in literal[: top - len(merged)]]
-    merged = merged[:top]
+    # needs the literal substring lane, and the lane runs whether or not the
+    # ranked lanes already fill `top`: with an embedder they nearly always do.
+    literal, matching = _literal_matches(con, query, query_vector)
+    merged = _place_literal(ranked, literal, matching, top)
     if not merged:
         return []
     # One read for all hits: a chunk deleted by a concurrent ingest is simply absent.

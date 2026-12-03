@@ -1,3 +1,4 @@
+import math
 import sqlite3
 
 import pytest
@@ -100,24 +101,112 @@ def test_short_cjk_query_ignores_punctuation_and_spacing(con, tmp_path, query):
     assert hits and hits[0].path == "hr.md"
 
 
-def test_short_cjk_fallback_is_capped_and_ranked(con, tmp_path):
+def test_short_cjk_fallback_ranks_substance_over_repetition(con, tmp_path):
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "policy.md").write_text("員工薪資政策：薪資每月五日發放，年終獎金依據績效。\n", encoding="utf-8")
+    (root / "stuffed.md").write_text("薪資薪資薪資薪資薪資薪資。\n", encoding="utf-8")
+    (root / "mention.md").write_text("福利條款提及薪資一次。\n", encoding="utf-8")
+    ingest(con, root, None)
+    paths = [h.path for h in search(con, "薪資", None, top=10, max_distance=MAXD)]
+    # Counting occurrences would put stuffed.md first; it only repeats the query.
+    assert paths[0] == "policy.md"
+    assert paths[-1] == "stuffed.md"
+
+
+def test_short_cjk_fallback_is_capped(con, tmp_path):
     from company_brain.config import CANDIDATES
 
     root = tmp_path / "zh"
     root.mkdir()
-    # One dense chunk (two occurrences) must outrank the sparser ones.
-    (root / "dense.md").write_text("薪資薪資：薪資政策說明。\n", encoding="utf-8")
     for i in range(CANDIDATES + 10):
         (root / f"noise{i:03d}.md").write_text(f"薪資條款第{i}項。\n", encoding="utf-8")
     ingest(con, root, None)
-    hits = search(con, "薪資", None, top=50, max_distance=MAXD)
-    assert hits[0].path == "dense.md"
-    # The fallback must not exceed the candidate cap, otherwise thousands of
-    # arbitrary-order ids crowd the vector-ranked answers out of the top.
-    assert len(hits) <= CANDIDATES
+    # top is larger than the cap, so only the cap can hold the list to CANDIDATES.
+    hits = search(con, "薪資", None, top=CANDIDATES + 30, max_distance=MAXD)
+    assert len(hits) == CANDIDATES
 
 
-def test_short_cjk_fallback_does_not_evict_vector_ranked_answer(con, tmp_path):
+def test_short_cjk_cap_applies_after_relevance(con, tmp_path):
+    from company_brain.config import CANDIDATES
+
+    root = tmp_path / "zh"
+    root.mkdir()
+    for i in range(CANDIDATES + 10):
+        (root / f"stuffed{i:03d}.md").write_text("薪資" * 6 + f"{i}。\n", encoding="utf-8")
+    # Ingested last, so a cap applied before ranking (by id or by occurrence
+    # count) drops it before it is ever compared.
+    (root / "zz_policy.md").write_text("員工薪資政策：薪資每月五日發放，年終獎金依據績效。\n", encoding="utf-8")
+    ingest(con, root, None)
+    hits = search(con, "薪資", None, top=5, max_distance=MAXD)
+    assert hits[0].path == "zz_policy.md"
+
+
+class AngleEmbedder:
+    """Puts each text on the unit circle by the first marker it contains, so a
+    test fixes every vector rank exactly. The query sits at angle 0."""
+
+    def __init__(self, angles):
+        self.angles = angles
+
+    def embed(self, texts, input_type):
+        from company_brain.config import DIM
+
+        out = []
+        for t in texts:
+            a = 0.0 if input_type == "query" else next(v for k, v in self.angles.items() if k in t)
+            v = [0.0] * DIM
+            v[0], v[1] = math.cos(a), math.sin(a)
+            out.append(v)
+        return out
+
+
+def _ranked_lanes_fill_top(con, tmp_path):
+    """Seven vector hits that do not contain 薪資, and one document that does
+    but sits outside the vector lane's distance limit."""
+    root = tmp_path / "zh"
+    root.mkdir()
+    (root / "best.md").write_text("本公司的薪酬政策如下所述。\n", encoding="utf-8")
+    angles = {"薪酬": 0.0, "發放日": 2.0}  # 2 rad is an L2 distance of 1.68 > MAXD
+    for i in range(6):
+        (root / f"benefit{i}.md").write_text(f"福利說明第{i}條。\n", encoding="utf-8")
+        angles[f"第{i}條"] = 0.05 * (i + 1)
+    (root / "payday.md").write_text("員工薪資發放日為每月五日。\n", encoding="utf-8")
+    emb = AngleEmbedder(angles)
+    ingest(con, root, emb)
+    return emb
+
+
+def test_literal_lane_runs_when_ranked_lanes_fill_top(con, tmp_path, monkeypatch):
+    from company_brain import search as S
+
+    emb = _ranked_lanes_fill_top(con, tmp_path)
+    ranked = S.rrf_merge(S.fts_search(con, "薪資"), S.vec_search(con, "薪資", emb, MAXD))
+    assert len(ranked) >= 5, "precondition: the ranked lanes fill top"
+    assert "payday.md" not in [
+        r[0] for r in con.execute(
+            "SELECT d.path FROM chunks c JOIN documents d ON d.id = c.doc_id "
+            f"WHERE c.id IN ({','.join(str(cid) for cid, _, _ in ranked)})")
+    ], "precondition: the verbatim document is not in a ranked lane"
+
+    calls = []
+    real = S._literal_matches
+    monkeypatch.setattr(S, "_literal_matches", lambda *a, **k: calls.append(a[1]) or real(*a, **k))
+    hits = S.search(con, "薪資", emb, top=5, max_distance=MAXD)
+    assert calls == ["薪資"], "the literal lane must run on the embedder path"
+    assert "payday.md" in [h.path for h in hits]
+
+
+def test_literal_lane_never_takes_rank_one(con, tmp_path):
+    emb = _ranked_lanes_fill_top(con, tmp_path)
+    hits = search(con, "薪資", emb, top=5, max_distance=MAXD)
+    assert hits[0].path == "best.md" and "vec" in hits[0].sources
+    assert hits[-1].path == "payday.md" and hits[-1].sources == ["literal"]
+    # With a single slot the ranked answer keeps it.
+    assert [h.path for h in search(con, "薪資", emb, top=1, max_distance=MAXD)] == ["best.md"]
+
+
+def test_short_cjk_fallback_does_not_evict_vector_ranked_answer(con, tmp_path, monkeypatch):
     """A literal-substring match must not push a semantically better answer out.
 
     The literal lane is coarse: it only knows the characters appear somewhere
@@ -164,7 +253,12 @@ def test_short_cjk_fallback_does_not_evict_vector_ranked_answer(con, tmp_path):
     vec = S.vec_search(con2, "薪資", emb, 1.2)
     assert answer_cid in vec, "precondition: the answer must be in the vector lane"
 
+    ran = []
+    real = S._literal_matches
+    monkeypatch.setattr(S, "_literal_matches",
+                        lambda *a, **k: ran.append(real(*a, **k)) or ran[-1])
     hits = S.search(con2, "薪資", emb, top=5, max_distance=1.2)
+    assert ran and len(ran[0][1]) == 20, "the literal lane must actually run and match the noise"
     paths = [h.path for h in hits]
     assert "answer.md" in paths, f"literal noise evicted the answer: {paths}"
     con2.close()
